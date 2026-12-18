@@ -10,7 +10,7 @@ export class Query {
   public async query(
     table: Map<any, any>,
     filter?: ((record: any) => boolean) | FilterQuery,
-    limit = 50
+    limit?: number
   ) {
     const records = new Map();
 
@@ -23,7 +23,7 @@ export class Query {
       ) {
         records.set(k, v.value);
 
-        if (limit && records.size >= limit) break;
+        if (limit != null && records.size >= limit) break;
       }
     }
 

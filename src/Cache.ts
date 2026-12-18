@@ -29,12 +29,18 @@ export class Cache {
 
   /**
    * @description Find tables that should be evicted based on LRU policy.
+   * @param currentTableCount The current number of tables held in memory
+   * @param exclude Optional table name to never evict (e.g. the active table)
    */
-  public findTablesForEviction(currentTableCount: number): string[] {
+  public findTablesForEviction(
+    currentTableCount: number,
+    exclude?: string
+  ): string[] {
     if (currentTableCount <= this.cacheLimit) return [];
 
     const evictionCount = currentTableCount - this.cacheLimit;
     const evictionCandidates = Array.from(this.tableAccessTimes.entries())
+      .filter(([tableName]) => tableName !== exclude)
       .sort((a, b) => a[1] - b[1]) // Sort by access time (oldest first)
       .slice(0, evictionCount)
       .map(([tableName]) => tableName);

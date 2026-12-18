@@ -29,7 +29,8 @@ export async function startServer(config: CombinedConfiguration) {
       return c.json({ statusCode: 400, body: 'tableName is required' });
 
     const result = await db.getTableSize(body.tableName);
-    if (!result) c.json({ statusCode: 404, body: null });
+    if (result === undefined || result === null)
+      return c.json({ statusCode: 404, body: null });
 
     return c.json({ statusCode: 200, body: result });
   });
@@ -49,7 +50,8 @@ export async function startServer(config: CombinedConfiguration) {
     if (options) operation.options = options;
 
     const result = await db.get(operation);
-    if (!result) c.json({ statusCode: 404, body: null });
+    if (result === undefined || result === null)
+      return c.json({ statusCode: 404, body: null });
 
     return c.json({ statusCode: 200, body: result });
   });
@@ -57,10 +59,10 @@ export async function startServer(config: CombinedConfiguration) {
   server.post('/write', async (c: any) => {
     const body = c.req.body;
 
-    if (!body.tableName || body.value === undefined)
+    if (!body.tableName || !body.key || body.value === undefined)
       return c.json({
         statusCode: 400,
-        body: 'tableName and value are required'
+        body: 'tableName, key, and value are required'
       });
 
     const operation: WriteOperation = {

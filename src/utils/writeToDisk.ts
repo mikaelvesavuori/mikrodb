@@ -30,7 +30,10 @@ export async function writeToDisk(
       const encryptedData = encryption.encrypt(dataString, key, iv);
       buffer = encryption.serialize(encryptedData);
     } catch (error) {
-      console.error('Encryption failed:', error);
+      // Never silently fall back to writing unencrypted data to disk
+      throw new Error(
+        `Encryption failed, aborting write to protect data: ${(error as Error).message}`
+      );
     }
   }
 

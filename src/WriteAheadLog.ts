@@ -40,7 +40,7 @@ export class WriteAheadLog {
    * The maximum size of the WAL buffer before checkpointing.
    */
   private readonly maxWalSizeBeforeCheckpoint = Number.parseInt(
-    process.env.MAX_WAL_BUFFER_SIZE || (1024 * 1024 * 0.1).toString() // 100 KB
+    process.env.MAX_WAL_BUFFER_SIZE || `${100 * 1024}` // 100 KB
   );
 
   /**
@@ -149,7 +149,7 @@ export class WriteAheadLog {
         if (table && index < lastPosition) continue;
 
         const [
-          _timestamp,
+          entryTimestamp,
           operation,
           tableName,
           version,
@@ -179,7 +179,7 @@ export class WriteAheadLog {
             data: {
               value,
               version: parsedVersion,
-              timestamp: now,
+              timestamp: Number(entryTimestamp) || now,
               expiration: parsedExpiration
             }
           });
@@ -242,8 +242,6 @@ export class WriteAheadLog {
 
     if (this.walBuffer.length === 0) return;
 
-    const copiedBuffer = JSON.parse(JSON.stringify([...this.walBuffer]));
-
     const bufferToFlush = [...this.walBuffer];
 
     try {
@@ -260,8 +258,7 @@ export class WriteAheadLog {
         if (this.checkpointCallback) {
           setImmediate(async () => {
             try {
-              // @ts-expect-error
-              await this.checkpointCallback();
+              await this.checkpointCallback?.();
             } catch (error) {
               console.error('Error during automatic checkpoint:', error);
             }
@@ -269,12 +266,14 @@ export class WriteAheadLog {
         }
       }
     } catch (error: any) {
+      // The entries stay in the buffer since it was never cleared,
+      // so they can be retried on the next flush
       console.error(`Failed to flush WAL: ${error.message}`);
-      this.walBuffer = copiedBuffer;
       throw error;
     }
 
-    this.walBuffer = [];
+    // Keep any entries that were appended while flushing to disk
+    this.walBuffer = this.walBuffer.slice(bufferToFlush.length);
   }
 
   /**

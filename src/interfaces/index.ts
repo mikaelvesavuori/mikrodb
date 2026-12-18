@@ -99,6 +99,7 @@ export type TableOptions = {
   walFileName: string;
   walInterval: number;
   encryptionKey?: string;
+  maxWriteOpsBeforeFlush?: number;
 };
 
 /**
@@ -126,7 +127,7 @@ export type CheckpointOptions = {
   table: Table;
   wal: WriteAheadLog;
   walFile: string;
-  checkpointIntervalMs: number;
+  checkpointIntervalMs?: number;
 };
 
 /**
@@ -143,10 +144,7 @@ export interface CacheOptions {
  * Valid names for Change Data Capture events.
  */
 export type ChangeDataCaptureEventName =
-  | 'item.deleted'
-  | 'item.expired'
-  | 'item.written'
-  | 'table.deleted';
+  'item.deleted' | 'item.expired' | 'item.written' | 'table.deleted';
 
 /**
  * @description The full, combined set of configurations

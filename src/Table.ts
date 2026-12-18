@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { readFile, readdir, unlink, writeFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import { MikroEvent } from 'mikroevent';
 
 import type {
@@ -20,7 +20,7 @@ import { Query } from './Query.js';
 import { WriteAheadLog } from './WriteAheadLog.js';
 
 import { configDefaults } from './utils/configDefaults.js';
-import { time } from './utils/index.js';
+import { assertValidTableName, time } from './utils/index.js';
 import { writeToDisk } from './utils/writeToDisk.js';
 
 /**
@@ -55,10 +55,7 @@ export class Table {
   /**
    * The maximum number of writes that happen before flushing data to disk.
    */
-  private readonly maxWriteOpsBeforeFlush = process.env
-    .MAX_WRITE_OPS_BEFORE_FLUSH
-    ? Number.parseInt(process.env.MAX_WRITE_OPS_BEFORE_FLUSH, 10)
-    : configDefaults().db.maxWriteOpsBeforeFlush;
+  private readonly maxWriteOpsBeforeFlush: number;
 
   /**
    * Optional encryption key to use for encrypt and decrypt actions.
@@ -79,6 +76,9 @@ export class Table {
     this.databaseDirectory = databaseDirectory;
     this.walFile = join(this.databaseDirectory, walFileName);
     this.encryptionKey = options.encryptionKey ? options.encryptionKey : null;
+    this.maxWriteOpsBeforeFlush =
+      options.maxWriteOpsBeforeFlush ??
+      configDefaults().db.maxWriteOpsBeforeFlush;
 
     if (!existsSync(this.databaseDirectory)) mkdirSync(this.databaseDirectory);
 
@@ -119,17 +119,51 @@ export class Table {
   }
 
   /**
+   * @description Convert an in-memory record (`{ value, v, t, x }`) to the
+   * storage record shape used by the binary file format.
+   */
+  private toStorageRecord(record: any) {
+    return {
+      value: record?.value,
+      version: record?.v ?? record?.version ?? 0,
+      timestamp: record?.t ?? record?.timestamp ?? 0,
+      expiration: record?.x ?? record?.expiration ?? 0
+    };
+  }
+
+  /**
+   * @description Convert a storage record (`{ value, version, timestamp, expiration }`)
+   * to the in-memory shape used by the table (`{ value, v, t, x }`).
+   */
+  private toMemoryRecord(record: any) {
+    return {
+      value: record?.value,
+      v: record?.version ?? record?.v ?? 0,
+      t: record?.timestamp ?? record?.t ?? 0,
+      x: record?.expiration ?? record?.x ?? 0
+    };
+  }
+
+  /**
+   * @description Check if an in-memory record has expired.
+   */
+  private isExpired(item: any): boolean {
+    return !!item && item.x > 0 && time() > item.x;
+  }
+
+  /**
    * @description Switch the active table by loading it into memory if it's not already loaded.
    * The table will be created if it does not exist.
    */
   public async setActiveTable(tableName: string) {
+    assertValidTableName(tableName);
     if (this.activeTable === tableName) return;
 
     if (!this.hasTable(tableName)) await this.loadTable(tableName);
 
     await this.applyWALEntries(tableName);
 
-    await this.evictTablesIfNeeded();
+    await this.evictTablesIfNeeded(tableName);
 
     this.activeTable = tableName;
   }
@@ -148,12 +182,20 @@ export class Table {
     for (const table of tables) {
       const tableOps = operations.filter((op) => op.tableName === table);
 
-      if (tableName && !this.hasTable(table)) await this.loadTable(table);
-      else this.createTable(table);
+      // Always load the persisted table first (a missing file yields an empty
+      // table), then replay the WAL entries on top of it. This ensures an
+      // undecryptable or invalid table file fails loudly instead of being
+      // silently bypassed by the replayed WAL entries.
+      if (!this.hasTable(table)) await this.loadTable(table);
 
       for (const op of tableOps) {
         if (op.operation === 'W' && op.data)
-          this.setItem(table, op.key, op.data);
+          this.setItem(table, op.key, {
+            value: op.data.value,
+            v: op.data.version ?? 0,
+            t: op.data.timestamp ?? time(),
+            x: op.data.expiration ?? 0
+          });
         else if (op.operation === 'D') await this.deleteItem(table, op.key);
       }
     }
@@ -163,6 +205,7 @@ export class Table {
    * @description Load the table from disk into memory using a binary format.
    */
   private async loadTable(tableName: string): Promise<void> {
+    assertValidTableName(tableName);
     if (this.hasTable(tableName)) return;
 
     const filePath = join(this.databaseDirectory, tableName);
@@ -186,21 +229,28 @@ export class Table {
         const decryptedString = this.encryption.decrypt(encryptedData, key);
         fileBuffer = Buffer.from(decryptedString, 'binary');
       } catch (error) {
-        console.error(`Failed to decrypt ${tableName}:`, error);
+        // Never fall back to parsing (or worse, overwriting) undecryptable data
+        throw new Error(
+          `Failed to decrypt table "${tableName}": ${(error as Error).message}`
+        );
       }
     }
 
-    if (encryptedBuffer.length < 8) {
+    if (fileBuffer.length < 8) {
       console.warn(`Table file ${tableName} is too small, recreating...`);
       this.createTable(tableName);
       return;
     }
 
     const tableData = this.persistence.readTableFromBinaryBuffer(fileBuffer);
-    this.data.set(tableName, tableData);
+    const memoryData = new Map<string, any>();
+    for (const [key, record] of tableData.entries())
+      memoryData.set(key, this.toMemoryRecord(record));
+
+    this.data.set(tableName, memoryData);
 
     if (this.data.size > this.cache.cacheLimit)
-      setImmediate(() => this.evictTablesIfNeeded());
+      setImmediate(() => this.evictTablesIfNeeded(tableName));
   }
 
   /**
@@ -222,14 +272,14 @@ export class Table {
     }
 
     const table = this.getTable(tableName);
-    let results = await this.query.query(table, options.filter, options.limit);
+    const results = await this.query.query(table, options.filter);
 
-    if (options.sort) results = results.sort(options.sort);
+    if (typeof options.sort === 'function') results.sort(options.sort);
 
     if (options.offset != null || options.limit != null) {
       const start = options.offset || 0;
-      const end = options.limit ? start + options.limit : undefined;
-      results = results.slice(start, end);
+      const end = options.limit != null ? start + options.limit : undefined;
+      return results.slice(start, end);
     }
 
     return results;
@@ -242,7 +292,7 @@ export class Table {
     operation: WriteOperation | WriteOperation[],
     options: WriteOperationOptions = {}
   ): Promise<boolean> {
-    const { concurrencyLimit = 10, flushImmediately = false } = options;
+    const { concurrencyLimit = 10 } = options;
 
     const operations = Array.isArray(operation) ? operation : [operation];
     const totalOperations = operations.length;
@@ -270,7 +320,7 @@ export class Table {
     }
 
     // If requested or batch is complete, ensure everything is flushed
-    if (flushImmediately || totalOperations >= 0) await this.flush();
+    await this.flush();
 
     return true;
   }
@@ -394,6 +444,7 @@ export class Table {
    * @description Create a table if it does not exist.
    */
   public createTable(tableName: string) {
+    assertValidTableName(tableName);
     this.trackTableAccess(tableName);
 
     if (!this.hasTable(tableName)) this.data.set(tableName, new Map());
@@ -420,12 +471,37 @@ export class Table {
   }
 
   /**
-   * @description Delete a table.
+   * @description Delete a table, including its file on disk.
    */
   public async deleteTable(tableName: string) {
+    assertValidTableName(tableName);
     this.trackTableAccess(tableName);
 
     this.data.delete(tableName);
+
+    // Drop any buffered writes for the table so it is not recreated on flush
+    this.writeBuffer = this.writeBuffer.filter((entry) => {
+      try {
+        return JSON.parse(entry).tableName !== tableName;
+      } catch {
+        return true;
+      }
+    });
+
+    // Remove the table file and any dump file from disk
+    for (const fileName of [tableName, `${tableName}_dump.json`]) {
+      try {
+        await unlink(join(this.databaseDirectory, fileName));
+      } catch (error: any) {
+        if (error?.code !== 'ENOENT')
+          console.error(
+            `Failed to delete ${fileName}: ${error?.message || error}`
+          );
+      }
+    }
+
+    this.cache.removeTable(tableName);
+    if (this.activeTable === tableName) this.activeTable = null;
 
     const operation: ChangeDataCaptureEventName = 'table.deleted';
     const { success, errors } = await this.mikroEvent.emit(operation, {
@@ -460,8 +536,13 @@ export class Table {
     const item = this.data.get(tableName)?.get(key);
 
     if (!item) return;
-    if (item?.x !== 0 && Date.now() > item?.x) {
-      this.deleteItem(tableName, key); // FIXME? This should be awaited but ignoring that for now as that would mean substantial changes...
+    if (this.isExpired(item)) {
+      this.deleteItem(tableName, key).catch((error) =>
+        console.error(
+          `Failed to lazily delete expired key ${key} in table ${tableName}:`,
+          error
+        )
+      );
       return;
     }
 
@@ -481,7 +562,7 @@ export class Table {
     const data = this.data.get(tableName);
     if (!data) return [];
 
-    return Array.from(data);
+    return Array.from(data).filter(([, item]) => !this.isExpired(item));
   }
 
   /**
@@ -573,7 +654,15 @@ export class Table {
         async ([tableName]) => {
           const fullTableData = this.getTable(tableName);
           const tablePath = join(this.databaseDirectory, tableName);
-          await writeToDisk(tablePath, fullTableData, this.encryptionKey);
+
+          // Convert to the storage record shape and drop expired items
+          const storageData = new Map<string, any>();
+          for (const [key, record] of fullTableData.entries()) {
+            if (this.isExpired(record)) continue;
+            storageData.set(key, this.toStorageRecord(record));
+          }
+
+          await writeToDisk(tablePath, storageData, this.encryptionKey);
         }
       );
 
@@ -582,7 +671,9 @@ export class Table {
       // Clear only the processed entries
       this.writeBuffer = this.writeBuffer.slice(bufferSnapshot.length);
     } catch (error: any) {
+      // The unprocessed entries stay in the buffer for a future retry
       console.error(`Failed to flush writes: ${error.message}`);
+      throw error;
     }
   }
 
@@ -604,8 +695,11 @@ export class Table {
   /**
    * @description Evict any tables that are flagged for cleaning.
    */
-  private async evictTablesIfNeeded() {
-    const tablesToEvict = this.cache.findTablesForEviction(this.data.size);
+  private async evictTablesIfNeeded(keepTable?: string) {
+    const tablesToEvict = this.cache.findTablesForEviction(
+      this.data.size,
+      keepTable
+    );
 
     for (const tableName of tablesToEvict) {
       // First, ensure any pending changes are written to disk
@@ -639,19 +733,53 @@ export class Table {
   }
 
   /**
-   * @description Dump (write) one or more tables to disk in JSON format.
+   * @description Dump (write) one table to disk in JSON format.
    */
-  public async dump(tableName?: string) {
-    if (tableName) await this.setActiveTable(tableName);
+  private async dumpTableToDisk(tableName: string) {
+    await this.setActiveTable(tableName);
 
-    // biome-ignore lint/style/noNonNullAssertion: The activeTable value should always exist
-    const table = this.getAll(this.activeTable!);
+    const table = this.getAll(tableName);
 
     await writeFile(
-      `${this.databaseDirectory}/${this.activeTable}_dump.json`,
+      join(this.databaseDirectory, `${tableName}_dump.json`),
       JSON.stringify(table),
       'utf8'
     );
+  }
+
+  /**
+   * @description Dump (write) one—or if no table name is provided, all—tables to JSON file(s) on disk.
+   */
+  public async dump(tableName?: string) {
+    if (tableName) {
+      assertValidTableName(tableName);
+      await this.dumpTableToDisk(tableName);
+      return;
+    }
+
+    // Dump all tables that exist on disk, not only the ones loaded in memory
+    const walFileName = basename(this.walFile);
+    const entries = await readdir(this.databaseDirectory, {
+      withFileTypes: true
+    });
+
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+
+      const name = entry.name;
+      if (name === walFileName) continue;
+      if (name.endsWith('.checkpoint')) continue;
+      if (name.includes('.tmp.')) continue;
+      if (name.endsWith('_dump.json')) continue;
+
+      try {
+        assertValidTableName(name);
+      } catch {
+        continue;
+      }
+
+      await this.dumpTableToDisk(name);
+    }
   }
 
   /**

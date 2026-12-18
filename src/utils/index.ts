@@ -1,3 +1,23 @@
+import { ValidationError } from '../errors/index.js';
+
+/**
+ * @description Validate a table name to avoid path traversal and other invalid filesystem names.
+ * Table names become file names on disk, so they must be restricted to a safe character set.
+ */
+export const assertValidTableName = (tableName: string): void => {
+  if (
+    typeof tableName !== 'string' ||
+    tableName.length === 0 ||
+    tableName.length > 255 ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(tableName) ||
+    tableName.includes('..')
+  ) {
+    throw new ValidationError(
+      `Invalid table name "${tableName}". Table names may only contain alphanumerics, dots, dashes, and underscores, must not contain "..", and must be at most 255 characters.`
+    );
+  }
+};
+
 /**
  * @description Get the current time as a Unix timestamp.
  */

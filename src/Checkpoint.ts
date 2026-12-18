@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, unlink, writeFile } from 'node:fs/promises';
 
 import type { CheckpointOptions } from './interfaces/index.js';
 
@@ -56,7 +56,8 @@ export class Checkpoint {
     this.table = table;
     this.wal = wal;
     this.walFile = walFile;
-    this.checkpointInterval = checkpointIntervalMs;
+    this.checkpointInterval =
+      checkpointIntervalMs || this.defaultCheckpointIntervalMs;
     this.lastCheckpointTime = time();
   }
 
@@ -85,7 +86,10 @@ export class Checkpoint {
       try {
         await this.checkpoint();
       } catch (error) {
-        throw new CheckpointError(`Checkpoint interval failed: ${error}`);
+        console.error(
+          `Checkpoint interval failed:`,
+          error instanceof Error ? error.message : error
+        );
       }
     }, this.checkpointInterval);
   }
@@ -126,14 +130,24 @@ export class Checkpoint {
       // 3. Read ALL WAL entries (including what was just flushed)
       const tablesInWAL = await this.getTablesFromWAL();
 
-      // 4. Apply all WAL operations to memory and persist to disk
+      // 4. Apply all WAL operations to memory and persist to disk.
+      // If any table fails to persist, abort before touching the WAL
+      // so no acknowledged operations are lost.
       await this.persistTables(tablesInWAL);
 
-      // 5. ONLY NOW truncate WAL file
+      // 5. Write a checkpoint marker, then ONLY NOW truncate WAL file.
+      // The marker allows crash recovery to detect an incomplete checkpoint.
+      const checkpointFile = `${this.walFile}.checkpoint`;
+      await writeFile(checkpointFile, `${now}`, 'utf8');
       await writeFile(this.walFile, '', 'utf8');
 
-      // 6. Clear positions only after successful truncation
+      // 6. Clear positions and remove the marker only after successful truncation
       this.wal.clearPositions();
+      try {
+        await unlink(checkpointFile);
+      } catch {
+        // A missing marker is fine, it just means a rerun of the checkpoint
+      }
 
       this.lastCheckpointTime = now;
     } catch (error: any) {
@@ -173,21 +187,22 @@ export class Checkpoint {
 
   /**
    * @description Persist tables to disk.
+   * Throws if any table fails to persist so the checkpoint aborts
+   * and the WAL is left intact for a future retry.
    */
   private async persistTables(tableNames: Set<string>): Promise<void> {
-    const persistPromises = Array.from(tableNames).map(async (tableName) => {
-      try {
-        await this.table.flushTableToDisk(tableName);
-        console.log(`Checkpointed table "${tableName}"`);
-      } catch (error: any) {
-        console.error(
-          `Failed to checkpoint table "${tableName}": ${error.message}`
-        );
-        console.error('Skipping corrupted table and continuing checkpoint...');
-        //throw new CheckpointError(`Failed to checkpoint table "${tableName}": ${error.message}`);
-      }
-    });
-
-    await Promise.allSettled(persistPromises);
+    await Promise.all(
+      Array.from(tableNames).map(async (tableName) => {
+        try {
+          await this.table.flushTableToDisk(tableName);
+          if (process.env.DEBUG === 'true')
+            console.log(`Checkpointed table "${tableName}"`);
+        } catch (error: any) {
+          throw new CheckpointError(
+            `Failed to checkpoint table "${tableName}": ${error.message}`
+          );
+        }
+      })
+    );
   }
 }

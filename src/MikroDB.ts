@@ -57,25 +57,19 @@ export class MikroDB {
     const events = options?.events || {};
 
     if (options?.debug) process.env.DEBUG = 'true';
-    if (options?.maxWriteOpsBeforeFlush)
-      process.env.MAX_WRITE_OPS_BEFORE_FLUSH =
-        maxWriteOpsBeforeFlush.toString();
 
     this.table = new Table(
       {
         databaseDirectory,
         walFileName,
         walInterval,
-        encryptionKey
+        encryptionKey,
+        maxWriteOpsBeforeFlush
       },
       events as EventConfig
     );
 
     const wal = this.table.getWAL();
-
-    this.table
-      .getWAL()
-      .setCheckpointCallback(() => this.checkpoint.checkpoint(true));
 
     this.checkpoint = new Checkpoint({
       table: this.table,
@@ -83,6 +77,8 @@ export class MikroDB {
       walFile: join(databaseDirectory, walFileName),
       checkpointIntervalMs: walInterval
     });
+
+    wal.setCheckpointCallback(() => this.checkpoint.checkpoint(true));
   }
 
   /**
@@ -152,7 +148,7 @@ export class MikroDB {
    */
   public async delete(operation: DeleteOperation) {
     const { tableName, key } = operation;
-    const expectedVersion = operation?.expectedVersion || null;
+    const expectedVersion = operation?.expectedVersion ?? null;
     return await this.table.delete(tableName, key, expectedVersion);
   }
 
